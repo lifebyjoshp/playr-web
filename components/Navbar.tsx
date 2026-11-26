@@ -4,6 +4,7 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
+import type { User } from "@supabase/supabase-js";
 import { supabase } from "../lib/supabase";
 import { BRAND } from "../lib/branding";
 import {
@@ -15,93 +16,249 @@ export default function Navbar() {
   const router = useRouter();
   const pathname = usePathname();
 
-  const [user, setUser] = useState<any>(null);
+  const [user, setUser] = useState<User | null>(null);
+
   const [activeAthlete, setActiveAthlete] =
     useState<ActiveAthleteProfile | null>(null);
 
   const [loading, setLoading] = useState(true);
   const [moreOpen, setMoreOpen] = useState(false);
 
+  /*
+   * RADR authentication and application recovery.
+   *
+   * Never await Supabase operations inside
+   * onAuthStateChange.
+   */
   useEffect(() => {
     let mounted = true;
+    let requestVersion = 0;
+    let currentUserId: string | null = null;
+    let running = false;
+    let pending = false;
+
+    let refreshTimer:
+      | ReturnType<typeof setTimeout>
+      | null = null;
 
     const loadNavigation = async () => {
-      const {
-        data: { user: currentUser },
-      } = await supabase.auth.getUser();
-
       if (!mounted) return;
 
-      setUser(currentUser);
+      if (running) {
+        pending = true;
+        return;
+      }
 
-      if (currentUser) {
-        try {
-          const context = await getActiveAthleteContext();
+      running = true;
+      const version = ++requestVersion;
 
-          if (mounted) {
-            setActiveAthlete(context?.activeAthlete || null);
-          }
-        } catch (error) {
-          console.error(
-            "Unable to load active athlete for navigation:",
-            error
-          );
+      try {
+        const {
+          data: { session },
+          error,
+        } = await supabase.auth.getSession();
 
-          if (mounted) {
-            setActiveAthlete(null);
-          }
+        if (!mounted || version !== requestVersion) {
+          return;
         }
-      } else {
-        setActiveAthlete(null);
-      }
 
-      if (mounted) {
-        setLoading(false);
-      }
-    };
-
-    void loadNavigation();
-
-    const { data: listener } = supabase.auth.onAuthStateChange(
-      async (_event, session) => {
-        if (!mounted) return;
+        if (error) {
+          console.error(
+            "Unable to restore RADR session:",
+            error.message
+          );
+          return;
+        }
 
         const currentUser = session?.user ?? null;
 
+        if (currentUserId !== currentUser?.id) {
+          setActiveAthlete(null);
+        }
+
+        currentUserId = currentUser?.id ?? null;
+
         setUser(currentUser);
+
+        // Navigation does not need to wait
+        // for athlete profile data.
+        setLoading(false);
 
         if (!currentUser) {
           setActiveAthlete(null);
-          setLoading(false);
           return;
         }
 
         try {
-          const context = await getActiveAthleteContext();
+          const context =
+            await getActiveAthleteContext();
 
-          if (mounted) {
-            setActiveAthlete(context?.activeAthlete || null);
+          if (
+            mounted &&
+            version === requestVersion &&
+            currentUserId === currentUser.id
+          ) {
+            setActiveAthlete(
+              context?.activeAthlete ?? null
+            );
           }
         } catch (error) {
+          // Preserve the previous athlete context
+          // during temporary connection failures.
           console.error(
-            "Unable to refresh active athlete for navigation:",
+            "Unable to load RADR athlete context:",
             error
           );
-
-          if (mounted) {
-            setActiveAthlete(null);
-          }
         }
+      } catch (error) {
+        console.error(
+          "RADR navigation recovery failed:",
+          error
+        );
+      } finally {
+        running = false;
 
         if (mounted) {
           setLoading(false);
+
+          if (pending) {
+            pending = false;
+            scheduleRefresh();
+          }
         }
       }
+    };
+
+    function scheduleRefresh() {
+      if (!mounted) return;
+
+      if (refreshTimer !== null) {
+        clearTimeout(refreshTimer);
+      }
+
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null;
+        void loadNavigation();
+      }, 100);
+    }
+
+    /*
+     * Keep this callback synchronous.
+     *
+     * Supabase requests are scheduled separately
+     * to avoid authentication deadlocks.
+     */
+    const { data: listener } =
+      supabase.auth.onAuthStateChange(
+        (event, session) => {
+          if (!mounted) return;
+
+          const nextUser = session?.user ?? null;
+          const nextUserId = nextUser?.id ?? null;
+
+          const accountChanged =
+            currentUserId !== nextUserId;
+
+          if (accountChanged || event === "SIGNED_OUT") {
+            requestVersion++;
+            setActiveAthlete(null);
+          }
+
+          currentUserId = nextUserId;
+
+          setUser(nextUser);
+          setLoading(false);
+
+          if (!nextUser) {
+            setActiveAthlete(null);
+            setMoreOpen(false);
+            pending = false;
+
+            if (refreshTimer !== null) {
+              clearTimeout(refreshTimer);
+              refreshTimer = null;
+            }
+
+            return;
+          }
+
+          if (
+            accountChanged ||
+            event === "INITIAL_SESSION" ||
+            event === "SIGNED_IN" ||
+            event === "TOKEN_REFRESHED" ||
+            event === "USER_UPDATED"
+          ) {
+            scheduleRefresh();
+          }
+        }
+      );
+
+    /*
+     * Recover when RADR returns from the background.
+     */
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        scheduleRefresh();
+      }
+    };
+
+    const handleFocus = () => {
+      if (document.visibilityState === "visible") {
+        scheduleRefresh();
+      }
+    };
+
+    const handleOnline = () => {
+      scheduleRefresh();
+    };
+
+    const handlePageShow = () => {
+      scheduleRefresh();
+    };
+
+    document.addEventListener(
+      "visibilitychange",
+      handleVisibilityChange
     );
+
+    window.addEventListener("focus", handleFocus);
+
+    window.addEventListener("online", handleOnline);
+
+    window.addEventListener("pageshow", handlePageShow);
+
+    scheduleRefresh();
 
     return () => {
       mounted = false;
+      requestVersion++;
+
+      if (refreshTimer !== null) {
+        clearTimeout(refreshTimer);
+      }
+
       listener.subscription.unsubscribe();
+
+      document.removeEventListener(
+        "visibilitychange",
+        handleVisibilityChange
+      );
+
+      window.removeEventListener(
+        "focus",
+        handleFocus
+      );
+
+      window.removeEventListener(
+        "online",
+        handleOnline
+      );
+
+      window.removeEventListener(
+        "pageshow",
+        handlePageShow
+      );
     };
   }, []);
 
@@ -111,12 +268,24 @@ export default function Navbar() {
 
   const handleLogout = async () => {
     setMoreOpen(false);
-    await supabase.auth.signOut();
+
+    const { error } = await supabase.auth.signOut();
+
+    if (error) {
+      console.error("RADR logout failed:", error);
+      return;
+    }
+
+    setUser(null);
+    setActiveAthlete(null);
+
     router.push("/");
   };
 
   const getHref = (href: string) => {
-    return user ? href : "/login?message=login-required";
+    return user
+      ? href
+      : "/login?message=login-required";
   };
 
   const publicProfileHref =
@@ -213,7 +382,8 @@ export default function Navbar() {
 
           <nav className="hidden items-center gap-5 md:flex lg:gap-7">
             {desktopNavItems.map((item) => {
-              const active = user && isActive(item.href);
+              const active =
+                user && isActive(item.href);
 
               return (
                 <Link
@@ -272,7 +442,7 @@ export default function Navbar() {
         </div>
       </header>
 
-      {!loading && user && (
+      {user && (
         <>
           {moreOpen && (
             <div
@@ -281,7 +451,9 @@ export default function Navbar() {
             >
               <div
                 className="absolute bottom-0 left-0 right-0 rounded-t-[30px] border-t border-white/10 bg-[#0B1F5C] px-4 pb-[calc(env(safe-area-inset-bottom)+100px)] pt-4 shadow-2xl"
-                onClick={(event) => event.stopPropagation()}
+                onClick={(event) =>
+                  event.stopPropagation()
+                }
               >
                 <div className="mx-auto mb-5 h-1.5 w-12 rounded-full bg-white/20" />
 
@@ -344,7 +516,8 @@ export default function Navbar() {
             aria-label="Mobile navigation"
             className="fixed left-3 right-3 z-[70] grid grid-cols-6 rounded-[22px] border border-white/10 bg-[#0B1F5C]/95 p-1.5 shadow-2xl backdrop-blur-xl md:hidden"
             style={{
-              bottom: "calc(env(safe-area-inset-bottom) + 10px)",
+              bottom:
+                "calc(env(safe-area-inset-bottom) + 10px)",
             }}
           >
             {mobilePrimaryItems.map((item) => {
@@ -354,7 +527,9 @@ export default function Navbar() {
                 <Link
                   key={item.href}
                   href={item.href}
-                  aria-current={active ? "page" : undefined}
+                  aria-current={
+                    active ? "page" : undefined
+                  }
                   className={`flex min-h-[58px] min-w-0 flex-col items-center justify-center rounded-2xl px-0.5 text-center transition ${
                     active
                       ? "bg-white/10 text-[#D8F200]"
@@ -377,7 +552,9 @@ export default function Navbar() {
 
             <Link
               href={publicProfileHref}
-              aria-current={profileIsActive ? "page" : undefined}
+              aria-current={
+                profileIsActive ? "page" : undefined
+              }
               className={`flex min-h-[58px] min-w-0 flex-col items-center justify-center rounded-2xl px-0.5 text-center transition ${
                 profileIsActive
                   ? "bg-white/10 text-[#D8F200]"
@@ -398,7 +575,9 @@ export default function Navbar() {
 
             <button
               type="button"
-              onClick={() => setMoreOpen((current) => !current)}
+              onClick={() =>
+                setMoreOpen((current) => !current)
+              }
               aria-expanded={moreOpen}
               className={`flex min-h-[58px] min-w-0 flex-col items-center justify-center rounded-2xl px-0.5 text-center transition ${
                 moreOpen || moreIsActive
@@ -423,7 +602,9 @@ export default function Navbar() {
         </>
       )}
 
-      {!loading && !user && <div className="md:hidden" />}
+      {!loading && !user && (
+        <div className="md:hidden" />
+      )}
     </>
   );
 }
